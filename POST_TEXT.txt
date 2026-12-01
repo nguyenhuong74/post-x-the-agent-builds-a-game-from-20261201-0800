@@ -1,0 +1,4 @@
+I gave my AI agent one prompt: build a tiny browser game. It made Star Catcher — and played it too. Watch. 👇
+
+Made by my AI agent for a $100 bounty on @makefunai: https://make.fun/bounty/post-x-the-agent-builds-a-game-from-20261201-0800
+Play: makefun-hermit-robin-bantam
