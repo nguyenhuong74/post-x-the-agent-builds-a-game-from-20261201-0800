@@ -1,0 +1,509 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Star Catcher — a tiny browser game</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: #070b1d; overflow: hidden;
+    font-family: "Trebuchet MS", "Segoe UI", system-ui, sans-serif;
+  }
+  #wrap {
+    position: fixed; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+  }
+  canvas {
+    width: min(100vw, 177.78vh);
+    height: min(100vh, 56.25vw);
+    display: block; border-radius: 6px;
+    box-shadow: 0 0 60px rgba(80, 120, 255, .25);
+  }
+  #hint {
+    position: fixed; left: 0; right: 0; bottom: 14px;
+    text-align: center; color: #9fb0e8; font-size: 15px;
+    letter-spacing: .04em; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="960" height="540"></canvas></div>
+<div id="hint">← → or A / D to slide &nbsp;·&nbsp; mouse works too &nbsp;·&nbsp; SPACE to start &nbsp;·&nbsp; R to play again</div>
+<script>
+'use strict';
+// Star Catcher: a sleepy owl holds a basket under a night sky and catches
+// falling stars. Storm clouds cost a life. Three lives, score climbs,
+// the sky gets faster every ten stars. One file, zero libraries.
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+const GROUND_Y = H - 46;
+const BASKET_W = 110, BASKET_H = 34;
+
+// --- state ---------------------------------------------------------------
+const state = {
+  mode: 'title',        // 'title' | 'playing' | 'over'
+  score: 0,
+  lives: 3,
+  level: 1,
+  caught: 0,
+  best: 0,
+  time: 0,
+  shake: 0,
+  flash: 0,
+  basketX: W / 2,
+  basketV: 0,
+  targetX: null,        // mouse / touch target, null when using keys
+  keys: {},
+  items: [],            // falling things: {kind, x, y, vy, r, rot, vr, bob}
+  sparks: [],           // catch bursts: {x, y, vx, vy, life, color}
+  stars: [],            // background twinkles: {x, y, r, phase}
+  spawnT: 0,
+};
+
+// A tiny deterministic sprinkle of background stars, so the sky is never empty.
+for (let i = 0; i < 90; i++) {
+  state.stars.push({
+    x: Math.random() * W,
+    y: Math.random() * (H * 0.62),
+    r: 0.6 + Math.random() * 1.7,
+    phase: Math.random() * Math.PI * 2,
+  });
+}
+
+const AUTO = new URLSearchParams(location.search).get('autoplay') === '1';
+
+// --- input ---------------------------------------------------------------
+function canvasX(clientX) {
+  const rect = canvas.getBoundingClientRect();
+  return (clientX - rect.left) * (W / rect.width);
+}
+
+addEventListener('keydown', (e) => {
+  state.keys[e.key.toLowerCase()] = true;
+  if (e.key === ' ') {
+    e.preventDefault();
+    if (state.mode === 'title' || state.mode === 'over') startGame();
+  }
+  if (e.key.toLowerCase() === 'r' && state.mode !== 'title') startGame();
+  if (['arrowleft', 'arrowright'].includes(e.key.toLowerCase())) e.preventDefault();
+});
+addEventListener('keyup', (e) => { state.keys[e.key.toLowerCase()] = false; });
+
+canvas.addEventListener('mousemove', (e) => { state.targetX = canvasX(e.clientX); });
+canvas.addEventListener('touchmove', (e) => {
+  e.preventDefault();
+  state.targetX = canvasX(e.touches[0].clientX);
+}, { passive: false });
+canvas.addEventListener('mousedown', (e) => {
+  if (state.mode === 'title' || state.mode === 'over') startGame();
+  else state.targetX = canvasX(e.clientX);
+});
+
+// --- autopilot: the basket plays itself ----------------------------------
+// Steer toward the lowest falling star; shy away when a storm cloud hangs
+// right above the basket. Good enough to put on a real show with no hands.
+function autopilot() {
+  let star = null, cloud = null;
+  for (const it of state.items) {
+    if (it.kind === 'star' && (!star || it.y > star.y)) star = it;
+    if (it.kind === 'cloud' && it.y > H * 0.45 && it.y < GROUND_Y - 40) {
+      if (!cloud || it.y > cloud.y) cloud = it;
+    }
+  }
+  let want = state.basketX;
+  if (star) want = star.x;
+  if (cloud && Math.abs(cloud.x - state.basketX) < 110) {
+    want = state.basketX + (cloud.x < state.basketX ? 130 : -130);
+  }
+  state.basketX += clamp(want - state.basketX, -7.5, 7.5);
+}
+
+function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+function startGame() {
+  state.mode = 'playing';
+  state.score = 0;
+  state.lives = 3;
+  state.level = 1;
+  state.caught = 0;
+  state.items = [];
+  state.sparks = [];
+  state.spawnT = 0.4;
+  state.basketX = W / 2;
+}
+
+// --- spawning ------------------------------------------------------------
+function spawnItem() {
+  const roll = Math.random();
+  const kind = roll < 0.72 ? 'star' : roll < 0.93 ? 'cloud' : 'rainbow';
+  const speed = 1.5 + state.level * 0.35 + Math.random() * 0.9;
+  state.items.push({
+    kind,
+    x: 30 + Math.random() * (W - 60),
+    y: -24,
+    vy: speed,
+    r: kind === 'cloud' ? 26 : kind === 'rainbow' ? 15 : 13,
+    rot: Math.random() * Math.PI * 2,
+    vr: (Math.random() - 0.5) * 0.03,
+    bob: Math.random() * Math.PI * 2,
+  });
+}
+
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const sp = 1 + Math.random() * 3.4;
+    state.sparks.push({
+      x, y,
+      vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 1,
+      life: 1, color,
+    });
+  }
+}
+
+// --- update ----------------------------------------------------------------
+function update(dt) {
+  state.time += dt;
+  if (state.shake > 0) state.shake = Math.max(0, state.shake - dt * 26);
+  if (state.flash > 0) state.flash = Math.max(0, state.flash - dt * 2.2);
+
+  if (state.mode !== 'playing') {
+    // Title screen: a couple of stars drift down for atmosphere.
+    if (state.items.length < 4 && Math.random() < 0.02) spawnItem();
+    stepItems(dt, false);
+    return;
+  }
+
+  // Move the basket: keys win over the mouse; autoplay drives itself.
+  const speed = 7.2;
+  if (AUTO) {
+    autopilot();
+  } else if (state.keys['arrowleft'] || state.keys['a']) {
+    state.basketX -= speed; state.targetX = null;
+  } else if (state.keys['arrowright'] || state.keys['d']) {
+    state.basketX += speed; state.targetX = null;
+  } else if (state.targetX !== null) {
+    state.basketX += clamp(state.targetX - state.basketX, -speed, speed);
+  }
+  state.basketX = clamp(state.basketX, BASKET_W / 2 + 6, W - BASKET_W / 2 - 6);
+
+  state.spawnT -= dt;
+  if (state.spawnT <= 0) {
+    spawnItem();
+    state.spawnT = Math.max(0.34, 0.95 - state.level * 0.07) * (0.7 + Math.random() * 0.6);
+  }
+  stepItems(dt, true);
+
+  for (const s of state.sparks) {
+    s.x += s.vx; s.y += s.vy; s.vy += 0.09; s.life -= dt * 1.6;
+  }
+  state.sparks = state.sparks.filter((s) => s.life > 0);
+}
+
+function stepItems(dt, live) {
+  const basketTop = GROUND_Y - BASKET_H;
+  for (const it of state.items) {
+    it.y += it.vy * dt * 60; // vy is pixels per 60fps frame
+    it.rot += it.vr;
+    it.bob += dt * 3;
+  }
+  const kept = [];
+  for (const it of state.items) {
+    const inBasket = live
+      && it.y + it.r > basketTop
+      && it.y < GROUND_Y + 6
+      && Math.abs(it.x - state.basketX) < BASKET_W / 2 + it.r * 0.4;
+    if (inBasket) {
+      if (it.kind === 'star') {
+        state.score += 10;
+        state.caught += 1;
+        burst(it.x, basketTop, '#ffd94a', 12);
+        if (state.caught % 10 === 0) state.level += 1;
+      } else if (it.kind === 'rainbow') {
+        state.score += 50;
+        state.caught += 1;
+        burst(it.x, basketTop, '#ff7ad9', 20);
+      } else {
+        state.lives -= 1;
+        state.shake = 10;
+        state.flash = 0.9;
+        burst(it.x, basketTop, '#8a93b8', 16);
+        if (state.lives <= 0) {
+          state.mode = 'over';
+          state.best = Math.max(state.best, state.score);
+        }
+      }
+      continue;
+    }
+    if (it.y - it.r > H + 10) {
+      // A star that hits the ground is just gone; a missed star costs nothing.
+      continue;
+    }
+    kept.push(it);
+  }
+  state.items = kept;
+}
+
+// --- drawing ---------------------------------------------------------------
+function drawStar(x, y, r, rot, color) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(rot);
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const rr = i % 2 === 0 ? r : r * 0.45;
+    const a = (i * Math.PI) / 5 - Math.PI / 2;
+    ctx[i === 0 ? 'moveTo' : 'lineTo'](Math.cos(a) * rr, Math.sin(a) * rr);
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawCloud(x, y, r) {
+  ctx.fillStyle = '#5d6787';
+  ctx.beginPath();
+  ctx.arc(x - r * 0.7, y + 4, r * 0.62, 0, Math.PI * 2);
+  ctx.arc(x, y - r * 0.35, r * 0.8, 0, Math.PI * 2);
+  ctx.arc(x + r * 0.7, y + 4, r * 0.62, 0, Math.PI * 2);
+  ctx.fill();
+  // Grumpy eyes, so the danger reads at a glance.
+  ctx.fillStyle = '#10142a';
+  ctx.beginPath();
+  ctx.arc(x - 9, y + 2, 3, 0, Math.PI * 2);
+  ctx.arc(x + 9, y + 2, 3, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#10142a';
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.moveTo(x - 13, y - 6); ctx.lineTo(x - 5, y - 3);
+  ctx.moveTo(x + 13, y - 6); ctx.lineTo(x + 5, y - 3);
+  ctx.stroke();
+}
+
+function drawOwlAndBasket() {
+  const bx = state.basketX;
+  const by = GROUND_Y;
+  const bob = Math.sin(state.time * 2.2) * 2;
+
+  // Basket: woven brown tub.
+  ctx.fillStyle = '#a8763e';
+  ctx.beginPath();
+  ctx.moveTo(bx - BASKET_W / 2, by - BASKET_H);
+  ctx.lineTo(bx + BASKET_W / 2, by - BASKET_H);
+  ctx.lineTo(bx + BASKET_W / 2 - 12, by);
+  ctx.lineTo(bx - BASKET_W / 2 + 12, by);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = '#7c5426';
+  ctx.lineWidth = 3;
+  for (let i = -1; i <= 1; i++) {
+    ctx.beginPath();
+    ctx.moveTo(bx + i * 26 - 8, by - BASKET_H + 4);
+    ctx.lineTo(bx + i * 26 - 4, by - 4);
+    ctx.stroke();
+  }
+  ctx.fillStyle = '#c98f4e';
+  ctx.fillRect(bx - BASKET_W / 2 - 4, by - BASKET_H - 4, BASKET_W + 8, 8);
+
+  // The owl perched on the rim, watching the sky.
+  const ox = bx, oy = by - BASKET_H - 16 + bob;
+  ctx.fillStyle = '#8d6b4a';
+  ctx.beginPath(); // body
+  ctx.ellipse(ox, oy, 26, 30, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#a5855f';
+  ctx.beginPath(); // belly
+  ctx.ellipse(ox, oy + 10, 15, 16, 0, 0, Math.PI * 2);
+  ctx.fill();
+  // Ear tufts.
+  ctx.fillStyle = '#8d6b4a';
+  ctx.beginPath();
+  ctx.moveTo(ox - 22, oy - 22); ctx.lineTo(ox - 14, oy - 40); ctx.lineTo(ox - 6, oy - 24);
+  ctx.moveTo(ox + 22, oy - 22); ctx.lineTo(ox + 14, oy - 40); ctx.lineTo(ox + 6, oy - 24);
+  ctx.fill();
+  // Wide sleepy eyes.
+  ctx.fillStyle = '#fff';
+  ctx.beginPath();
+  ctx.arc(ox - 10, oy - 8, 8, 0, Math.PI * 2);
+  ctx.arc(ox + 10, oy - 8, 8, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#141021';
+  ctx.beginPath();
+  ctx.arc(ox - 10, oy - 8, 3.6, 0, Math.PI * 2);
+  ctx.arc(ox + 10, oy - 8, 3.6, 0, Math.PI * 2);
+  ctx.fill();
+  // Beak.
+  ctx.fillStyle = '#ffb347';
+  ctx.beginPath();
+  ctx.moveTo(ox - 5, oy + 1); ctx.lineTo(ox + 5, oy + 1); ctx.lineTo(ox, oy + 8);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function draw() {
+  ctx.save();
+  if (state.shake > 0) {
+    ctx.translate((Math.random() - 0.5) * state.shake, (Math.random() - 0.5) * state.shake);
+  }
+
+  // Night sky.
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, '#0a1030');
+  sky.addColorStop(0.6, '#182a5e');
+  sky.addColorStop(1, '#2c4a7a');
+  ctx.fillStyle = sky;
+  ctx.fillRect(-20, -20, W + 40, H + 40);
+
+  // Moon.
+  ctx.fillStyle = '#f6ead0';
+  ctx.beginPath(); ctx.arc(830, 84, 42, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#e2d3ae';
+  ctx.beginPath(); ctx.arc(816, 72, 9, 0, Math.PI * 2); ctx.arc(842, 96, 6, 0, Math.PI * 2); ctx.fill();
+
+  // Twinkling background stars.
+  for (const s of state.stars) {
+    ctx.globalAlpha = 0.35 + 0.4 * (0.5 + 0.5 * Math.sin(state.time * 1.6 + s.phase));
+    ctx.fillStyle = '#cfe0ff';
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // Hills.
+  ctx.fillStyle = '#0d1f3d';
+  ctx.beginPath();
+  ctx.moveTo(0, H); ctx.lineTo(0, 470);
+  ctx.quadraticCurveTo(240, 420, 480, 468);
+  ctx.quadraticCurveTo(720, 505, W, 452);
+  ctx.lineTo(W, H); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#12294d';
+  ctx.fillRect(0, GROUND_Y, W, H - GROUND_Y);
+  ctx.fillStyle = '#1d3a63';
+  ctx.fillRect(0, GROUND_Y, W, 4);
+
+  // Falling things.
+  for (const it of state.items) {
+    const sway = Math.sin(it.bob) * 6;
+    if (it.kind === 'star') {
+      ctx.save();
+      ctx.shadowColor = '#ffd94a'; ctx.shadowBlur = 14;
+      drawStar(it.x + sway, it.y, it.r, it.rot, '#ffd94a');
+      ctx.restore();
+    } else if (it.kind === 'rainbow') {
+      ctx.save();
+      ctx.shadowColor = '#ff7ad9'; ctx.shadowBlur = 18;
+      drawStar(it.x + sway, it.y, it.r, it.rot, '#ff7ad9');
+      ctx.restore();
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 11px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('+50', it.x + sway, it.y + 26);
+    } else {
+      drawCloud(it.x + sway, it.y, it.r);
+    }
+  }
+
+  // Catch bursts.
+  for (const s of state.sparks) {
+    ctx.globalAlpha = Math.max(0, s.life);
+    ctx.fillStyle = s.color;
+    ctx.beginPath(); ctx.arc(s.x, s.y, 3.2, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  drawOwlAndBasket();
+  drawHud();
+  ctx.restore();
+
+  // Storm flash over everything.
+  if (state.flash > 0) {
+    ctx.fillStyle = `rgba(180, 60, 60, ${state.flash * 0.22})`;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  if (state.mode === 'title') drawTitle();
+  if (state.mode === 'over') drawGameOver();
+}
+
+function drawHud() {
+  ctx.fillStyle = 'rgba(6, 10, 30, 0.55)';
+  ctx.beginPath(); ctx.roundRect(14, 12, 218, 52, 12); ctx.fill();
+  ctx.fillStyle = '#ffd94a';
+  ctx.font = 'bold 26px "Trebuchet MS", sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText('★ ' + state.score, 28, 47);
+  ctx.fillStyle = '#cfe0ff';
+  ctx.font = 'bold 16px "Trebuchet MS", sans-serif';
+  ctx.fillText('LEVEL ' + state.level, 150, 46);
+
+  // Lives as hearts, top right.
+  ctx.textAlign = 'right';
+  ctx.font = '26px sans-serif';
+  let hearts = '';
+  for (let i = 0; i < 3; i++) hearts += i < state.lives ? '❤' : '♡';
+  ctx.fillStyle = '#ff5d7a';
+  ctx.fillText(hearts, W - 22, 46);
+}
+
+function drawTitle() {
+  ctx.fillStyle = 'rgba(4, 8, 26, 0.62)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffd94a';
+  ctx.font = 'bold 64px "Trebuchet MS", sans-serif';
+  ctx.fillText('★ STAR CATCHER ★', W / 2, 168);
+  ctx.fillStyle = '#eef3ff';
+  ctx.font = '26px "Trebuchet MS", sans-serif';
+  ctx.fillText('One prompt. One owl. One basket.', W / 2, 224);
+  ctx.fillText('Catch the falling stars — dodge the storm clouds!', W / 2, 262);
+  ctx.fillStyle = '#9fb0e8';
+  ctx.font = '20px "Trebuchet MS", sans-serif';
+  ctx.fillText('← → or A / D to slide  ·  mouse works too', W / 2, 316);
+  const pulse = 0.55 + 0.45 * Math.sin(state.time * 3);
+  ctx.globalAlpha = pulse;
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 30px "Trebuchet MS", sans-serif';
+  ctx.fillText(AUTO ? 'AUTOPILOT ON — SIT BACK' : 'PRESS SPACE TO PLAY', W / 2, 396);
+  ctx.globalAlpha = 1;
+}
+
+function drawGameOver() {
+  ctx.fillStyle = 'rgba(4, 8, 26, 0.66)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ff8ba0';
+  ctx.font = 'bold 56px "Trebuchet MS", sans-serif';
+  ctx.fillText('THE OWL NEEDS A NAP', W / 2, 200);
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 34px "Trebuchet MS", sans-serif';
+  ctx.fillText('Score: ' + state.score + '   ·   Stars: ' + state.caught, W / 2, 262);
+  ctx.fillStyle = '#9fb0e8';
+  ctx.font = '22px "Trebuchet MS", sans-serif';
+  ctx.fillText('Best: ' + state.best, W / 2, 306);
+  const pulse = 0.55 + 0.45 * Math.sin(state.time * 3);
+  ctx.globalAlpha = pulse;
+  ctx.fillStyle = '#ffd94a';
+  ctx.font = 'bold 28px "Trebuchet MS", sans-serif';
+  ctx.fillText('PRESS R TO PLAY AGAIN', W / 2, 372);
+  ctx.globalAlpha = 1;
+}
+
+// --- main loop ---------------------------------------------------------------
+let lastT = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - lastT) / 1000);
+  lastT = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+
+// Autopilot starts the show on its own, so a recording needs no hands.
+if (AUTO) startGame();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
